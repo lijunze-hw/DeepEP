@@ -2,6 +2,8 @@
 
 # UBX RDMA V2 Combine
 
+比较 EP16 Group4 和逐专家直发，见[UBX EP16 直发实验](ep16-direct-experiment.md)。
+
 UBX Combine 与 RDMA Dispatch 使用同一套 `deep_ep.ElasticBuffer`、`EPHandle`、
 `deep_ep._C`、`libdeepep_kernels.so` 和 SHMEM Runtime。构造 Buffer **之前**设置
 `DEEPEP_LL_BACKEND=rdma`，与现有 Dispatch 的选择方式一致；使用后不要修改该配置。
