@@ -499,6 +499,13 @@ class ElasticBuffer:
         with runtime.notify_lock:
             if runtime.notify_failed:
                 raise RuntimeError("A previous communication launch failed; restart the distributed job")
+            direct_peers = None
+            if getattr(runtime, "ep16_direct", "off") != "off":
+                from ...utils.ep16_direct import prepare
+
+                if smooth_int8:
+                    raise NotImplementedError("EP16 direct supports BF16 or prequantized FP8; no fused Smooth INT8")
+                direct_peers = prepare(runtime, native, (capacity, h, k, num_experts, dtype), plan["token_stride"])
             if runtime.ll_backend == "rdma" and runtime.world_size == 16:
                 runtime.prepare_low_latency_dispatch(h, k, num_experts, capacity, dtype, smooth_int8)
             producer = EventHandle()
@@ -552,6 +559,9 @@ class ElasticBuffer:
                         "destination_index": torch.empty((c, 3), dtype=torch.int32, device=hidden.device),
                         "comm_args": runtime.low_latency_comm_args,
                     }
+                    if direct_peers is not None:
+                        tensors["ep16_direct_peers"] = direct_peers
+                        tensors["ep16_expert_batch"] = runtime.ep16_expert_batch
                     if ep16:
                         tensors["pair8_plan"] = torch.empty((2, b, 16), dtype=torch.int32, device=hidden.device)
                     else:
@@ -599,6 +609,7 @@ class ElasticBuffer:
                         is_low_latency=True,
                     )
                     result.destination_index = tensors["destination_index"]
+                    result._ep16_direct = direct_peers is not None
                     if ep16:
                         result._put_route_tag = native.low_latency_pair8_tag
                         result.pair8_plan = tensors["pair8_plan"]
@@ -686,9 +697,9 @@ class ElasticBuffer:
         native, npu = require_native("ElasticBuffer.combine"), npu_api()
         b, k, h, e = handle.num_tokens, handle.num_topk, handle.hidden, handle.num_experts
         dtype = str(x.dtype).removeprefix("torch.")
-        tiling = native.low_latency_combine_tiling(
-            runtime.world_size, b, h, k, e, dtype, handle.num_max_tokens_per_rank
-        )
+        args = (runtime.world_size, b, h, k, e, dtype, handle.num_max_tokens_per_rank)
+        tiling = (native.low_latency_combine_tiling(*args, rdma=False, direct=True)
+                  if getattr(handle, "_ep16_direct", False) else native.low_latency_combine_tiling(*args))
         with runtime.notify_lock:
             if runtime.notify_failed:
                 raise RuntimeError("A previous communication launch failed; restart the distributed job")
@@ -864,6 +875,8 @@ class ElasticBuffer:
                         "Smooth INT8 dispatch requires the low-latency path and a BF16 [1, H] "
                         "FP32 smooth table"
                     )
+        if getattr(runtime, "ep16_direct", "off") != "off":
+            raise NotImplementedError("EP16 direct requires a supported ordinary LL configuration")
         if runtime.ll_backend == "rdma" and runtime.world_size == 16:
             raise NotImplementedError("EP16 RoCE Dispatch requires a supported low-latency configuration")
         with runtime.notify_lock:
