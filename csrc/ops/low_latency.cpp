@@ -1,6 +1,9 @@
 // Copyright (c) 2026, Lu Lu
 
 #include "ops/low_latency.hpp"
+#ifdef DEEPEP_HAS_EP16_DIRECT_VMM
+#include "ops/ep16_direct_vmm.hpp"
+#endif
 #include <pybind11/stl.h>
 #include <climits>
 #include <stdexcept>
@@ -185,6 +188,9 @@ void bind_low_latency(py::module_& module)
 {
     if (deepep_ll_core_protocol_version() != deep_ep::kLlCoreProtocolVersion)
         throw std::runtime_error("LL Host/device core protocol mismatch; rebuild and reinstall the complete wheel");
+#ifdef DEEPEP_HAS_EP16_DIRECT_VMM
+    ep16_direct::bind(module);
+#endif
     module.attr("low_latency_pair8_fixed_pitch") = true;
     module.attr("low_latency_pair8_tag") = deep_ep::kPair8HandleTag;
     module.attr("low_latency_put_route_tag") = deep_ep::kEpServerDedupPutRouteTag;
@@ -315,6 +321,7 @@ void bind_low_latency(py::module_& module)
                 py::dict result;
                 result["pair8"] = p == 16;
                 result["capacity_rows"] = plan.capacityRows;
+                result["token_stride"] = plan.data.tokenStride;
                 // Smooth INT8 emits one FP32 scale per expanded row; the legacy
                 // per-128 packing only applies to prequantized FP8.
                 result["scale_packs"] = smooth ? 1 : (h + 127) / 128;
@@ -359,7 +366,9 @@ void bind_low_latency(py::module_& module)
     });
     module.def(
         "low_latency_combine_tiling",
-        [](int p, int b, int h, int k, int e, const std::string& dtype, int num_max_tokens_per_rank, bool rdma) {
+        [](int p, int b, int h, int k, int e, const std::string& dtype, int num_max_tokens_per_rank, bool rdma,
+           bool direct) {
+            if (direct && (p != 16 || rdma)) throw std::invalid_argument("Direct LL requires EP16 MTE");
             if (rdma) {
                 return bytes(ubx::v2_tiling(p, b, h, k, e, combine_dtype_code(dtype), num_max_tokens_per_rank,
                                             query_ll_core_config().active, deep_ep::kNumRanksPerHost,
@@ -371,6 +380,7 @@ void bind_low_latency(py::module_& module)
                 throw std::invalid_argument("LL combine exceeds dtype, topology, UB or workspace limits");
             }
             CombineDedup::EpServerDedupCombineTilingData data{};
+            data.directDispatch = uint8_t(direct);
             data.bs = b;
             data.h = h;
             data.numMaxTokensPerRank = num_max_tokens_per_rank;
@@ -380,7 +390,7 @@ void bind_low_latency(py::module_& module)
             return bytes(data);
         },
         py::arg("world"), py::arg("tokens"), py::arg("hidden"), py::arg("topk"), py::arg("experts"), py::arg("dtype"),
-        py::arg("capacity"), py::arg("rdma") = false);
+        py::arg("capacity"), py::arg("rdma") = false, py::arg("direct") = false);
     module.def("initialize_low_latency_dispatch",
                [](Session& session, int h, int k, int e, int capacity, const std::string& dtype, bool smooth_int8,
                   uintptr_t stream_address) {
@@ -449,7 +459,14 @@ void bind_low_latency(py::module_& module)
             throw std::invalid_argument("Invalid LL token count, output capacity, workspace or stream");
         }
         auto get = [&](const char* name, Shape shape, const char* type) { return tensor(tensors[name], shape, type); };
-        const bool dedup = deep_ep::EpServerDedupEnabled(uint32_t(capacity), uint32_t(session.world()),
+        const bool direct = tensors.contains("ep16_direct_peers");
+        const int expert_batch = tensors.contains("ep16_expert_batch") ? tensors["ep16_expert_batch"].cast<int>() : 0;
+        if ((expert_batch != 0 && expert_batch != 1 && expert_batch != 2 && expert_batch != 4 && expert_batch != 8)
+            || (expert_batch && !direct))
+            throw std::invalid_argument("Invalid EP16 expert batch");
+        if (direct && (session.world() != 16 || session.ll_rdma() || smooth_int8))
+            throw std::invalid_argument("Direct LL requires EP16 MTE and BF16 or prequantized FP8");
+        const bool dedup = !direct && deep_ep::EpServerDedupEnabled(uint32_t(capacity), uint32_t(session.world()),
                                                         session.ll_rdma());
         // PUT Combine stores the FIRST_HOP inbox base in one 32-bit header word
         // and publishes base + member as an int32 destination_index row. Reject
@@ -515,6 +532,12 @@ void bind_low_latency(py::module_& module)
         }
         void* rdma_remote_base = session.ll_rdma() ? session.workspace() : nullptr;
         void* rdma_stage_base = session.ll_rdma() ? session.ll_rdma_stage() : nullptr;
+        if (direct) {
+            require_npu(tensors["ep16_direct_peers"], "EP16 direct peer table");
+            if (!tensors["ep16_direct_peers"].attr("device").equal(tensors["input"].attr("device")))
+                throw std::invalid_argument("EP16 direct peer table must reside on the input NPU");
+            rdma_stage_base = get("ep16_direct_peers", {16, 2}, "int64");
+        }
         session.workspace();  // Validate the owning context before launch.
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
@@ -526,7 +549,7 @@ void bind_low_latency(py::module_& module)
                                  session.ll_rdma() ? int(session.ll_rdma_qps()) : 0, int64_t(session.capacity()),
                                  session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
                                  int(deep_ep::jit_num_ubuf_bytes_per_vec_core()), int(group), fp8, smooth_int8, dedup,
-                                 session.ll_rdma(), reinterpret_cast<void*>(stream_address));
+                                 session.ll_rdma(), reinterpret_cast<void*>(stream_address), direct, expert_batch);
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {

@@ -25,7 +25,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_serv
     // no longer borrows a TPipe scratch buffer.
     const uint32_t magic = deep_ep::RotateDispatchServerDedupMagic(deep_ep::comm::MakeTransportView(args), AscendC::GetBlockIdx());
     const auto* td = reinterpret_cast<const volatile __gm__ CombineDedup::EpServerDedupCombineTilingData*>(tilingData);
-    const bool enableDedup = deep_ep::EpServerDedupEnabled(td->numMaxTokensPerRank);
+    const bool enableDedup = !td->directDispatch && deep_ep::EpServerDedupEnabled(td->numMaxTokensPerRank);
     CombineDedup::CombineMemoryServerDedupKernel kernel;
     kernel.Init(commArgs, expertOut, destinationIndex, sendCounts, expertScales, tokenType, relayReadIndex, sourceMask,
                 yOut, td->bs, td->numMaxTokensPerRank, td->h, td->topK, td->moeExpertNum, td->dtype, 0, magic,

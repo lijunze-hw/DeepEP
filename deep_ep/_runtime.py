@@ -111,6 +111,12 @@ class Runtime:
             profile = _MEGAMOE_PROFILES[self._megamoe_backend]
         native = require_native("Runtime.__init__")
         self.ll_backend = os.environ.get("DEEPEP_LL_BACKEND", "mte")
+        self.ep16_direct = os.environ.get("DEEPEP_EP16_DIRECT", "off")
+        batch_text = os.environ.get("DEEPEP_EP16_EXPERT_BATCH", "0")
+        # Invalid values participate in the collective configuration handshake
+        # before rejection, avoiding a lone rank exiting before its peers.
+        self.ep16_expert_batch = int(batch_text) if batch_text in ("0", "1", "2", "4", "8") else 15
+        self.direct_arena = None
         if self.ll_backend not in ("mte", "rdma"):
             raise ValueError("DEEPEP_LL_BACKEND must be mte or rdma")
         integer("capacity", capacity, 2 << 20, profile.maximum_capacity if profile else (1 << 63) - 1)
@@ -231,6 +237,8 @@ class Runtime:
                     # PR101 peers use a shape-dependent mailbox pitch.
                     + 512 * int(self.ll_backend == "rdma" and size == 16 and
                                 getattr(native, "low_latency_pair8_fixed_pitch", False))
+                    + ({"off": 0, "clos": 1, "mesh-clos": 2}.get(self.ep16_direct, 3) << 24)
+                    + (self.ep16_expert_batch << 26)
                     + ((int(getattr(native, "megamoe_combine_qps", 0)) << 8) if self.use_roce else 0)
                 )
                 if store_group:
@@ -306,6 +314,16 @@ class Runtime:
                     else:
                         dist.all_gather_object(topology, (_host_boot_id(), mapping, self.device), group=group)
                     validate_ndr_topology(topology)
+            if self.ep16_expert_batch not in (0, 1, 2, 4, 8) or (self.ep16_expert_batch and self.ep16_direct == "off"):
+                raise ValueError("DEEPEP_EP16_EXPERT_BATCH must be 0, 1, 2, 4 or 8; nonzero requires EP16 direct")
+            if self.ep16_direct != "off":
+                if self.ep16_direct not in ("clos", "mesh-clos"):
+                    raise ValueError("DEEPEP_EP16_DIRECT must be off, clos or mesh-clos")
+                if (size != 16 or self.ll_backend != "mte" or not udma or self._megamoe or combine_only
+                        or capacity != 8 << 30 or group is None):
+                    raise ValueError("EP16 direct needs an EP16 MTE ElasticBuffer, a group and 8 GiB")
+                if not hasattr(native, "Ep16DirectArena"):
+                    raise RuntimeError("Rebuild with a CANN SDK supporting aclrtMemMapSetLink for EP16 direct")
             self.rank, self.world_size = rank, size
             self.capacity = capacity
             self.notify_lock = threading.RLock()
@@ -403,6 +421,12 @@ class Runtime:
         with getattr(self, "notify_lock", nullcontext()), _LOCK:
             if self.closed:
                 return
+            if getattr(self, "direct_arena", None) is not None:
+                from .utils.ep16_direct import phase
+
+                phase(self, "ep16-direct/drain", lambda: self.stream.synchronize())
+                phase(self, "ep16-direct/release-peers", self.direct_arena.release_peers)
+                phase(self, "ep16-direct/release-local", self.direct_arena.release_local)
             if getattr(self, "use_roce", False):
                 self._roce_collective("close")
             elif getattr(self, "host_coordinated", False):
@@ -413,6 +437,8 @@ class Runtime:
                 self.native.close()
             self.notify_inflight = None
             self.low_latency_comm_args = None
+            if getattr(self, "direct_arena", None) is not None:
+                self.direct_peers = self.direct_arena = None
             self.closed = True
             _OWNER = None
 

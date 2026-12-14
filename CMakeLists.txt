@@ -51,6 +51,18 @@ target_include_directories(_C PRIVATE "${DEEPEP_PLATFORM_INCLUDE}")
 target_link_directories(_C PRIVATE "${ASCEND_HOME_PATH}/lib64" "${TORCH_NPU_PATH}/lib" ${TORCH_LIBRARY_DIRS})
 target_link_libraries(_C PRIVATE platform tiling_api unified_dlog)
 target_compile_definitions(_C PRIVATE DEEPEP_LL_RDMA=1)
+include(CheckCXXSourceCompiles)
+include(CMakePushCheckState)
+cmake_push_check_state(RESET)
+set(CMAKE_REQUIRED_INCLUDES "${ASCEND_HOME_PATH}/include")
+set(CMAKE_REQUIRED_LIBRARIES "${ASCENDCL_LIBRARY}")
+check_cxx_source_compiles("#include <acl/acl.h>
+int main() { return aclrtMemMapSetLink(nullptr, ACL_RT_MEM_ACCESS_UB_MULTI_PORT_PATH); }"
+    DEEPEP_HAS_EP16_DIRECT_VMM)
+cmake_pop_check_state()
+if(DEEPEP_HAS_EP16_DIRECT_VMM)
+    target_compile_definitions(_C PRIVATE DEEPEP_HAS_EP16_DIRECT_VMM=1)
+endif()
 # The JIT builds device code for the same SDK as this host module, so it must
 # use the doorbell mode recorded in the SDK identity instead of a fixed value.
 target_compile_definitions(_C PRIVATE DEEPEP_JIT_PI_ON_CHIP=${DEEPEP_SHMEM_HNS_1825_PI_ON_CHIP})

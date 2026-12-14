@@ -16,6 +16,10 @@
 #include <deep_ep/common/ub.hpp>
 #include <deep_ep/comm/transport.hpp>
 #include <deep_ep/layout/ep/token.hpp>
+#ifdef DEEPEP_EP16_DIRECT_STRIPE
+#include <deep_ep/layout/ep/direct_stripe.hpp>
+#include <deep_ep/layout/ep/expert_batch.hpp>
+#endif
 #include <deep_ep/layout/ep/workspace.hpp>
 #include <deep_ep/layout/ep/diagnostics.hpp>
 #include <deep_ep/comm/device_profile.hpp>
@@ -547,6 +551,10 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
     // Sender stage. Token-slice arrays are capacity-sized (per-core maximum).
     struct alignas(kNumUbAlignmentBytes) SenderState {
         alignas(kNumUbAlignmentBytes) uint32_t qdst[kNumMaxRoutes];
+#ifdef DEEPEP_EP16_EXPERT_BATCH
+        alignas(kNumUbAlignmentBytes) uint32_t expert_prefix[kNumExperts + 1U];
+        alignas(kNumUbAlignmentBytes) uint32_t expert_cursor[kNumExperts];
+#endif
         alignas(kNumUbAlignmentBytes) float route_weights[kNumPerCoreTokens * int(kNumTopk)];
         alignas(kNumUbAlignmentBytes) float source_weights[kNumPerCoreTokens * int(kNumTopk)];
         alignas(kNumUbAlignmentBytes) uint32_t source_masks[kNumPerCoreTokens];
@@ -1584,6 +1592,24 @@ __aicore__ inline uint32_t sender_first_hop(SenderPhaseState& st, __ubuf__ Layou
     return mesh.FirstK();
 }
 
+#ifdef DEEPEP_EP16_DIRECT_STRIPE
+template <class Layout>
+__aicore__ inline __gm__ uint8_t* direct_packet_slot(const DispatchContext& ctx, uint32_t peer, uint32_t position) {
+    static_assert(Layout::kNumRanks == 16 && !Layout::kDedupMode);
+#ifdef DEEPEP_EP16_EXPERT_BATCH
+    const auto slot = ep16_direct::locate_expert(position, Layout::kNumMaxTokensPerRank, Layout::kNumExperts,
+                                          uint32_t(ctx.window_offset != 0));
+#else
+    const auto slot = ep16_direct::locate(position, Layout::kNumMaxTokensPerRank, Layout::kNumExperts,
+                                          uint32_t(ctx.window_offset != 0));
+#endif
+    // MTE 和跨机 RDMA 互斥；仅本 JIT 特化复用未用的 stage 实参传入两列地址。
+    const auto* bases = reinterpret_cast<__gm__ const uint64_t*>(ctx.view.rdma_stage_base);
+    using layout_t = typename Layout::layout_t;
+    return reinterpret_cast<__gm__ uint8_t*>(bases[2U * peer + slot.rail]) + slot.index * layout_t::kData.tokenStride;
+}
+#endif
+
 template <class Layout, class XType>
 __aicore__ inline void sender_send_packet(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st,
                                           uint32_t token, uint32_t firstK, uint32_t expert, uint32_t q, uint32_t mask) {
@@ -1595,6 +1621,10 @@ __aicore__ inline void sender_send_packet(DispatchContext& ctx, __ubuf__ Layout*
     constexpr EpServerDedupDataLayout data_ = layout_t::kData;
 
     const uint32_t destination = expert / localExperts_;
+#ifdef DEEPEP_EP16_DIRECT_STRIPE
+    if (expert >= Layout::kNumExperts) return;  // 屏蔽路由没有有效的目标槽。
+    EP_DEVICE_ASSERT(q < kMaxTokens);
+#endif
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     if (st.packet_profile)
         st.packet_profile->SendBegin(ctx.view.remote_write(destination),
@@ -1625,12 +1655,19 @@ __aicore__ inline void sender_send_packet(DispatchContext& ctx, __ubuf__ Layout*
     const uint64_t offset = DispatchServerDedupDispatchOffset(data_, ctx.view.rank, destination, expert % localExperts_,
                                                               q, ctx.view.num_ranks, localExperts_, kMaxTokens) +
                             ctx.window_offset;
+#ifdef DEEPEP_EP16_DIRECT_STRIPE
+    const uint32_t position = uint32_t((offset - ctx.window_offset - data_.dispatchOffset) / data_.tokenStride);
+    asc_copy_ub2gm_align(direct_packet_slot<Layout>(ctx, destination, position), out, 1U,
+                         uint32_t(data_.tokenStride), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                         uint32_t(data_.tokenStride), uint32_t(data_.tokenStride));
+#else
 #ifndef DEEPEP_LL_NO_COMM
     if (ctx.view.remote_write(destination))
         st.rdma_batch.Enqueue(destination, offset, out, lanes_ > 1U);
     else
 #endif
         comm::Packet(ctx.view, destination, offset, out, uint32_t(data_.tokenStride), 7U);
+#endif
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     if (st.packet_profile) st.packet_profile->GroupSubmitted();
 #endif
@@ -1738,8 +1775,67 @@ __aicore__ inline void sender_send_with_dedup(DispatchContext& ctx, __ubuf__ Lay
     }
 }
 
+#ifdef DEEPEP_EP16_EXPERT_BATCH
+// Both batch=1 and batch=8 use the same counting sort, expert chunks, core
+// assignment, physical map and UB packing. Only MTE3 submission width differs.
+template <class Layout, class XType>
+__aicore__ inline void sender_send_expert_batches(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st) {
+    using State = typename Layout::layout_t;
+    constexpr auto data = State::kData;
+    constexpr uint32_t lanes = Layout::kSenderLanes, cores = State::kNumSendCores;
+    constexpr uint32_t width = DEEPEP_EP16_EXPERT_BATCH < lanes ? DEEPEP_EP16_EXPERT_BATCH : lanes;
+    constexpr uint32_t local = State::kNumLocalExperts, topk = Layout::kNumTopk;
+    static_assert(Layout::kNumRanks == 16 && !Layout::kDedupMode && !Layout::kRdmaMode);
+    auto* prefix = ub->workspace.phases.sender.expert_prefix;
+    auto* cursor = ub->workspace.phases.sender.expert_cursor;
+    auto* ordered = ub->workspace.phases.sender.qdst;
+    ep16_direct::group_routes(ub->workspace.routes, ctx.num_tokens * topk, Layout::kNumExperts,
+                              prefix, cursor, ordered);
+    SenderInputOperations<Layout, XType> operations{ctx, ub, st};
+    uint32_t task = 0;
+    for (uint32_t expert = 0; expert < Layout::kNumExperts; ++expert) {
+        const uint32_t count = prefix[expert + 1U] - prefix[expert], destination = expert / local;
+        EP_DEVICE_ASSERT(count <= Layout::kNumMaxTokensPerRank);
+        for (uint32_t first = 0; first < count; first += lanes, ++task) {
+            if (task % cores != ctx.core.index) continue;
+            const uint32_t size = math::min(lanes, count - first);
+            // Retire the complete previous chunk before reusing any wire lane.
+            for (uint32_t lane = 0; lane < lanes; ++lane)
+                asc_sync_wait(PIPE_MTE3, PIPE_V, event_t(lane));
+            for (uint32_t lane = 0; lane < size; ++lane) {
+                const uint32_t route = ordered[prefix[expert] + first + lane];
+                st.input_reuse.prepare(route / topk, operations);
+                sender_fill_tail<Layout>(ctx, ub, st, st.cached_payload, route / topk, route % topk,
+                                          destination, 0U);
+                Sync<PIPE_S, PIPE_V>();
+                auto* wire = st.out + lane * data.tokenStride;
+                ub::PackPayload(wire, st.cached_payload, uint32_t(data.blockCount));
+                ub::SetPacketMarker(wire, PacketReceiveLayout::kCompact);
+            }
+            Sync<PIPE_V, PIPE_MTE3>();
+            const uint32_t region = ((uint32_t(ctx.view.rank) + destination) % 16U) * local + expert % local;
+            for (uint32_t lane = 0; lane < size; lane += width) {
+                const uint32_t rows = math::min(width, size - lane), bytes = rows * uint32_t(data.tokenStride);
+                asc_copy_ub2gm_align(
+                    direct_packet_slot<Layout>(ctx, destination, region * Layout::kNumMaxTokensPerRank + first + lane),
+                    st.out + lane * data.tokenStride, 1U, bytes,
+                    asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, bytes);
+            }
+            // Each row retains its own flags/header; short chunks send no padding rows.
+            for (uint32_t lane = 0; lane < lanes; ++lane)
+                asc_sync_notify(PIPE_MTE3, PIPE_V, event_t(lane));
+            st.packets += size;
+        }
+    }
+}
+#endif
+
 template <class Layout, class XType>
 __aicore__ inline void sender_send_without_dedup(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st) {
+#ifdef DEEPEP_EP16_EXPERT_BATCH
+    sender_send_expert_batches<Layout, XType>(ctx, ub, st);
+    return;
+#endif
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t sendCores_ = uint32_t(Layout::kNumVecCores / 2U);
     constexpr uint32_t k_ = Layout::kNumTopk;
@@ -1883,10 +1979,14 @@ struct ReceiverProbeResult {
 template <class Layout>
 __aicore__ inline __gm__ uint8_t* receiver_slot(DispatchContext& ctx, __ubuf__ Layout* ub, ReceiverPhaseState& st,
                                                 uint32_t j) {
+#ifdef DEEPEP_EP16_DIRECT_STRIPE
+    return direct_packet_slot<Layout>(ctx, ctx.view.rank, st.tasks.get_position(j));
+#else
     using layout_t = typename Layout::layout_t;
     constexpr EpServerDedupDataLayout data_ = layout_t::kData;
     return ctx.view.local_ptr() + ctx.window_offset + data_.dispatchOffset +
            static_cast<uint64_t>(st.tasks.get_position(j)) * data_.tokenStride;
+#endif
 }
 
 template <class Layout>

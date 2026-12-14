@@ -95,7 +95,7 @@ static void launch_dispatch(void* x, void* expert_ids, void* expert_scales, void
                             const int& num_topk, const int& num_experts, const int& num_vec_cores,
                             const int& num_ub_bytes, const int& num_ranks_per_group, const bool& prequantized,
                             const bool& smooth_int8, const bool& dedup, const bool& rdma,
-                            void* stream)
+                            void* stream, bool direct_stripe = false, int expert_batch = 0)
 {
     EP_HOST_ASSERT(num_vec_cores > 0 && num_max_tokens_per_rank > 0);
     EP_HOST_ASSERT(num_hidden_bytes > 0 && num_experts > 0 && num_topk > 0);
@@ -148,6 +148,16 @@ static void __instantiate_kernel() {{
     source += "SK_BIND(dispatch_jit, 0, dispatch_jit_sk0, dispatch_jit_sk1, dispatch_jit_sk2, dispatch_jit_sk3);\n";
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags = dispatch_flags();
+    if (direct_stripe) {
+        EP_HOST_ASSERT(num_ranks == 16 && !rdma && !dedup && rdma_stage_base != nullptr);
+        options.extra_bisheng_flags.emplace_back("-DDEEPEP_EP16_DIRECT_STRIPE=1");
+        source += "\n// EP16 direct-stripe v1\n";
+    }
+    if (expert_batch) {
+        EP_HOST_ASSERT(direct_stripe && (expert_batch == 1 || expert_batch == 2 || expert_batch == 4 || expert_batch == 8));
+        options.extra_bisheng_flags.emplace_back(std::format("-DDEEPEP_EP16_EXPERT_BATCH={}", expert_batch));
+        source += std::format("\n// EP16 expert-batch v1 size={}\n", expert_batch);
+    }
     if (rdma && num_ranks == 16) {
         // 仅设备特化解析单文件 EP16 实现；hidden/capacity 由模板实参传入。
         options.extra_bisheng_flags.emplace_back("-DDEEPEP_EP16_DISPATCH=1");
