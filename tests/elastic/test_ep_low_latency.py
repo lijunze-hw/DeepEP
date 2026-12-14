@@ -68,6 +68,8 @@ BALANCED_ROUTE_SEED = 20261014
 
 
 def routing_metadata(world, b, e, seed, route):
+    if route == "bench-random":
+        return dict(generator="moe-comm-bench-cpu-rand-topk", rng_seed=seed, physical_stride=e // world)
     balanced = route == "normal"
     return dict(
         generator="balanced-rank-distinct-roundrobin-v1" if balanced else "hotspot-expert-sample-v1",
@@ -285,7 +287,8 @@ def make_parser():
         action="store_true",
         help="Keep the test control group, but construct Buffer with rank/world_size",
     )
-    parser.add_argument("--route", choices=("normal", "hotspot"), default="normal")
+    parser.add_argument("--route", choices=("normal", "hotspot", "bench-random"), default="normal")
+    parser.add_argument("--ep16-ubx", action="store_true", help="Explicitly select the UBX Mesh+Clos LL implementation")
     parser.add_argument("--do-handle-copy", type=int, choices=(0, 1), default=1)
     parser.add_argument("--num-sms", type=int, default=0, help="LL only supports the default fixed schedule")
     parser.add_argument("--num-qps", type=int, default=0)
@@ -504,6 +507,10 @@ def summarize_kernel(samples_by_rank, kernel, tail):
     pooled = sample_stats(selected_samples)
     fastest = min(ranks, key=lambda row: row["mean_us"])
     slowest = max(ranks, key=lambda row: row["mean_us"])
+    if any(len(row) != len(samples_by_rank[0]) for row in samples_by_rank):
+        raise ValueError("Per-iteration rank maxima require equal sample counts")
+    maxima = [max(step) for step in zip(*samples_by_rank)]
+    slow_path = sample_stats(maxima[-tail:] if tail else maxima)
     return {
         "measurement": "kernel_duration_us",
         "kernel": kernel,
@@ -515,6 +522,8 @@ def summarize_kernel(samples_by_rank, kernel, tail):
         "min_rank_mean_kernel_us": fastest["mean_us"],
         "median_rank_mean_kernel_us": statistics.median(row["mean_us"] for row in ranks),
         "max_rank_mean_kernel_us": slowest["mean_us"],
+        "iteration_max_rank_p50_us": slow_path["p50_us"],
+        "iteration_max_rank_p95_us": slow_path["p95_us"],
         "fastest_rank": fastest["rank"],
         "slowest_rank": slowest["rank"],
     }
@@ -869,6 +878,12 @@ def make_routes(world, b, k, e, seed, route="normal"):
     """
     if world < 1 or b < 1 or e < world or e % world or not 1 <= k <= world:
         raise ValueError("Routes require B>0, E divisible by EP, and 1<=K<=EP")
+    if route == "bench-random":
+        import torch
+
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        return [torch.rand(b, e, generator=generator, device="cpu").topk(k, dim=1).indices.tolist()
+                for _ in range(world)]
     if route not in ("normal", "hotspot"):
         raise ValueError("Unknown routing mode")
     if route == "normal":
@@ -2481,6 +2496,18 @@ def run_case(buffer, args, rank, world, m, mode):
 
     def check_dispatch_batch():
         for payload, public_idx, public_weights, result_handle, expected_entries, checked_routes in pending_checks:
+            direct = os.environ.get("DEEPEP_EP16_DIRECT", "off") != "off"
+            if direct != getattr(result_handle, "_ep16_direct", False):
+                raise AssertionError("EP16 direct mode and actual Dispatch handle disagree")
+            if direct and not args.skip_check:
+                start = 0
+                for local, rows in enumerate(expected_entries):
+                    expert = rank * (args.num_experts // world) + local
+                    expected = sorted((s, t, checked_routes[s][t].index(expert)) for s, t in rows)
+                    actual = result_handle.destination_index[start:start + len(rows)].cpu().tolist()
+                    if sorted(map(tuple, actual)) != expected:
+                        raise AssertionError("Direct row metadata differs from the original expert routes")
+                    start += len(rows)
             # Never allow --skip-check to hide an HT fallback.
             if not result_handle.is_low_latency or public_idx is not None or public_weights is not None:
                 raise AssertionError("ST did not execute the LL backend or returned unexpected public weights")
@@ -2618,6 +2645,7 @@ def run_case(buffer, args, rank, world, m, mode):
         "correctness": "skipped" if args.skip_check else "passed",
         "backend": "ll",
         "config": case_config(args, m),
+        "tested_operations": ["dispatch", "combine"],
     }
     if not args.skip_perf_test or diagnostic_requested(args):
         if rank == 0:
@@ -2729,6 +2757,8 @@ def worker(local_rank, args):
         capability = {
             "active_aiv": core_config["active_aiv"],
             "transport": backend,
+            "ep16_direct": os.environ.get("DEEPEP_EP16_DIRECT", "off"),
+            "ep16_expert_batch": int(os.environ.get("DEEPEP_EP16_EXPERT_BATCH", "0")),
             "rdma_compiled": bool(getattr(native, "low_latency_rdma_enabled", False)),
             "roce_qps_per_peer": getattr(native, "low_latency_roce_qps_per_peer", None),
             "logical_group": compiled_group(native, world),
@@ -2801,6 +2831,7 @@ def worker(local_rank, args):
                 "buffer.create",
                 deep_ep.ElasticBuffer,
                 **identity_args,
+                **({"machine_type": "mesh_clos"} if args.ep16_ubx else {}),
                 num_bytes=args.num_bytes,
                 num_max_tokens_per_rank=validate_args(case, world),
                 hidden=0,
